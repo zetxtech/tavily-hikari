@@ -1087,67 +1087,67 @@ impl TavilyProxy {
             |(endpoint, cached_source, cached_ips, cached_regions, geo_refreshed_at)| {
                 let remote_attempt_admission = remote_attempt_admission.clone();
                 async move {
-                if refresh_mode == ForwardProxyGeoRefreshMode::LazyFillMissing
-                    && cached_source == ForwardProxyGeoSource::Trace
-                    && geo_refreshed_at > 0
-                    && !cached_ips.is_empty()
-                    && cached_regions.is_empty()
-                    && cached_ips.iter().any(|ip| is_global_geo_ip(ip))
-                {
-                    return ForwardProxyGeoCandidate {
-                        endpoint,
-                        host_ips: cached_ips,
-                        regions: Vec::new(),
-                        source: ForwardProxyGeoSource::Trace,
-                        geo_refreshed_at,
-                    };
-                }
+                    if refresh_mode == ForwardProxyGeoRefreshMode::LazyFillMissing
+                        && cached_source == ForwardProxyGeoSource::Trace
+                        && geo_refreshed_at > 0
+                        && !cached_ips.is_empty()
+                        && cached_regions.is_empty()
+                        && cached_ips.iter().any(|ip| is_global_geo_ip(ip))
+                    {
+                        return ForwardProxyGeoCandidate {
+                            endpoint,
+                            host_ips: cached_ips,
+                            regions: Vec::new(),
+                            source: ForwardProxyGeoSource::Trace,
+                            geo_refreshed_at,
+                        };
+                    }
 
-                let remote_attempt = match remote_attempt_admission {
-                    Some(controller) => match if manual_remote_attempt {
-                        controller.acquire_manual_attempt().await
-                    } else {
-                        controller.acquire_attempt().await
-                    } {
-                        Ok(lease) => Some(lease),
-                        Err(_) => {
-                            return ForwardProxyGeoCandidate {
-                                endpoint,
-                                host_ips: Vec::new(),
-                                regions: Vec::new(),
-                                source: ForwardProxyGeoSource::Unknown,
-                                geo_refreshed_at,
-                            };
-                        }
-                    },
-                    None => None,
-                };
-                let trace = self
-                    .fetch_forward_proxy_trace(
-                        &endpoint,
-                        trace_timeout,
-                        None,
-                        remote_attempt.as_ref(),
-                    )
-                    .await;
-                drop(remote_attempt);
-                if let Some((ip, _location)) = trace {
-                    return ForwardProxyGeoCandidate {
+                    let remote_attempt = match remote_attempt_admission {
+                        Some(controller) => match if manual_remote_attempt {
+                            controller.acquire_manual_attempt().await
+                        } else {
+                            controller.acquire_attempt().await
+                        } {
+                            Ok(lease) => Some(lease),
+                            Err(_) => {
+                                return ForwardProxyGeoCandidate {
+                                    endpoint,
+                                    host_ips: Vec::new(),
+                                    regions: Vec::new(),
+                                    source: ForwardProxyGeoSource::Unknown,
+                                    geo_refreshed_at,
+                                };
+                            }
+                        },
+                        None => None,
+                    };
+                    let trace = self
+                        .fetch_forward_proxy_trace(
+                            &endpoint,
+                            trace_timeout,
+                            None,
+                            remote_attempt.as_ref(),
+                        )
+                        .await;
+                    drop(remote_attempt);
+                    if let Some((ip, _location)) = trace {
+                        return ForwardProxyGeoCandidate {
+                            endpoint,
+                            host_ips: vec![ip],
+                            regions: Vec::new(),
+                            source: ForwardProxyGeoSource::Trace,
+                            geo_refreshed_at: refreshed_at,
+                        };
+                    }
+
+                    ForwardProxyGeoCandidate {
                         endpoint,
-                        host_ips: vec![ip],
+                        host_ips: Vec::new(),
                         regions: Vec::new(),
-                        source: ForwardProxyGeoSource::Trace,
+                        source: ForwardProxyGeoSource::Negative,
                         geo_refreshed_at: refreshed_at,
-                    };
-                }
-
-                ForwardProxyGeoCandidate {
-                    endpoint,
-                    host_ips: Vec::new(),
-                    regions: Vec::new(),
-                    source: ForwardProxyGeoSource::Negative,
-                    geo_refreshed_at: refreshed_at,
-                }
+                    }
                 }
             },
         ))
@@ -1872,12 +1872,14 @@ impl TavilyProxy {
             }
 
             let direct = {
-            let manager = self.forward_proxy.lock().await;
-            manager
-                .endpoint_by_key(forward_proxy::FORWARD_PROXY_DIRECT_KEY)
-                .filter(|endpoint| endpoint.is_selectable() && !manager.is_node_disabled(&endpoint.key))
-                .map(|endpoint| forward_proxy::SelectedForwardProxy::from_endpoint(&endpoint))
-        };
+                let manager = self.forward_proxy.lock().await;
+                manager
+                    .endpoint_by_key(forward_proxy::FORWARD_PROXY_DIRECT_KEY)
+                    .filter(|endpoint| {
+                        endpoint.is_selectable() && !manager.is_node_disabled(&endpoint.key)
+                    })
+                    .map(|endpoint| forward_proxy::SelectedForwardProxy::from_endpoint(&endpoint))
+            };
             let Some(direct) = direct else {
                 return Err(last_error.unwrap_or_else(|| {
                     ProxyError::Other("no selectable forward proxy endpoints available".to_string())
@@ -2122,7 +2124,7 @@ impl TavilyProxy {
         };
         Ok(TokenBillingGuard {
             billing_subject: billing_subject.to_string(),
-            _local: local_guard,
+            local: Some(local_guard),
             _subject_lock: QuotaSubjectLockGuard::new(
                 self.key_store.clone(),
                 billing_subject.to_string(),
@@ -2136,13 +2138,13 @@ impl TavilyProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::State, routing::get, Router};
+    use axum::{Router, extract::State, routing::get};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     use tokio::sync::Barrier;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
     fn request_phase_sum(output: &str, phase: &str) -> f64 {
         output
@@ -2206,10 +2208,7 @@ mod tests {
                 .expect("run subscription test server");
         });
         let client = Client::new();
-        let urls = vec![
-            format!("http://{addr}/sub1"),
-            format!("http://{addr}/sub2"),
-        ];
+        let urls = vec![format!("http://{addr}/sub1"), format!("http://{addr}/sub2")];
 
         let fetched = timeout(
             Duration::from_secs(2),

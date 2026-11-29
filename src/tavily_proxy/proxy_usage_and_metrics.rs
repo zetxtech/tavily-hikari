@@ -323,7 +323,12 @@ impl TavilyProxy {
                 UserBusinessCallOutcome::Failure
             };
             self.user_business_calls_1h_window
-                .record_event(&event.user_id, event.request_log_id, event.created_at, outcome)
+                .record_event(
+                    &event.user_id,
+                    event.request_log_id,
+                    event.created_at,
+                    outcome,
+                )
                 .await;
             self.record_server_pressure_event(
                 event.request_log_id,
@@ -719,7 +724,12 @@ impl TavilyProxy {
                     UserBusinessCallOutcome::Failure
                 };
                 self.user_business_calls_1h_window
-                    .record_event(&event.user_id, event.request_log_id, event.created_at, outcome)
+                    .record_event(
+                        &event.user_id,
+                        event.request_log_id,
+                        event.created_at,
+                        outcome,
+                    )
                     .await;
                 UserBusinessCallEventBridgeReceipt::Applied {
                     request_log_id: event.request_log_id,
@@ -1150,8 +1160,59 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
+        self.record_reserved_billing_attempt_for_subject_request_log_metadata(
+            token_id,
+            method,
+            path,
+            query,
+            http_status,
+            mcp_status,
+            counts_business_quota,
+            result_status,
+            error_message,
+            business_credits,
+            billing_subject,
+            api_key_id,
+            failure_kind,
+            key_effect_code,
+            key_effect_summary,
+            binding_effect_code,
+            binding_effect_summary,
+            selection_effect_code,
+            selection_effect_summary,
+            request_log_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_reserved_billing_attempt_for_subject_request_log_metadata(
+        &self,
+        token_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        http_status: Option<i64>,
+        mcp_status: Option<i64>,
+        counts_business_quota: bool,
+        result_status: &str,
+        error_message: Option<&str>,
+        business_credits: i64,
+        billing_subject: &str,
+        api_key_id: Option<&str>,
+        failure_kind: Option<&str>,
+        key_effect_code: Option<&str>,
+        key_effect_summary: Option<&str>,
+        binding_effect_code: Option<&str>,
+        binding_effect_summary: Option<&str>,
+        selection_effect_code: Option<&str>,
+        selection_effect_summary: Option<&str>,
+        request_log_id: Option<i64>,
+        credit_reservation_id: Option<&str>,
+    ) -> Result<i64, ProxyError> {
         let request_kind = classify_token_request_kind(path, None);
-        self.record_pending_billing_attempt_for_subject_with_kind_request_log(
+        self.record_reserved_billing_attempt_for_subject_with_kind_request_log(
             token_id,
             method,
             path,
@@ -1173,6 +1234,7 @@ impl TavilyProxy {
             selection_effect_code,
             selection_effect_summary,
             request_log_id,
+            credit_reservation_id,
         )
         .await
     }
@@ -1248,6 +1310,59 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
+        self.record_reserved_billing_attempt_for_subject_with_kind_request_log(
+            token_id,
+            method,
+            path,
+            query,
+            http_status,
+            mcp_status,
+            counts_business_quota,
+            result_status,
+            error_message,
+            business_credits,
+            billing_subject,
+            request_kind,
+            api_key_id,
+            failure_kind,
+            key_effect_code,
+            key_effect_summary,
+            binding_effect_code,
+            binding_effect_summary,
+            selection_effect_code,
+            selection_effect_summary,
+            request_log_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_reserved_billing_attempt_for_subject_with_kind_request_log(
+        &self,
+        token_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        http_status: Option<i64>,
+        mcp_status: Option<i64>,
+        counts_business_quota: bool,
+        result_status: &str,
+        error_message: Option<&str>,
+        business_credits: i64,
+        billing_subject: &str,
+        request_kind: &TokenRequestKind,
+        api_key_id: Option<&str>,
+        failure_kind: Option<&str>,
+        key_effect_code: Option<&str>,
+        key_effect_summary: Option<&str>,
+        binding_effect_code: Option<&str>,
+        binding_effect_summary: Option<&str>,
+        selection_effect_code: Option<&str>,
+        selection_effect_summary: Option<&str>,
+        request_log_id: Option<i64>,
+        credit_reservation_id: Option<&str>,
+    ) -> Result<i64, ProxyError> {
         let (log_id, event) = self
             .key_store
             .insert_token_log_pending_billing(
@@ -1272,6 +1387,7 @@ impl TavilyProxy {
                 selection_effect_code.unwrap_or(KEY_EFFECT_NONE),
                 selection_effect_summary,
                 request_log_id,
+                credit_reservation_id,
             )
             .await?;
         let receipt = self.apply_user_business_call_event_write(event).await;

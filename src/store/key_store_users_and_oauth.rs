@@ -565,12 +565,11 @@ impl KeyStore {
             let now = self.backend_time.now_ts();
             let mut tx = self.pool.begin().await?;
 
-            let user_exists = sqlx::query_scalar::<_, Option<i64>>(
-                r#"SELECT 1 FROM users WHERE id = ? LIMIT 1"#,
-            )
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let user_exists =
+                sqlx::query_scalar::<_, Option<i64>>(r#"SELECT 1 FROM users WHERE id = ? LIMIT 1"#)
+                    .bind(user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if user_exists.is_none() {
                 tx.rollback().await.ok();
                 return Err(ProxyError::Database(sqlx::Error::RowNotFound));
@@ -1377,6 +1376,7 @@ impl KeyStore {
         selection_effect_code: &str,
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
+        credit_reservation_id: Option<&str>,
     ) -> Result<(i64, UserBusinessCallEventWriteDecision), ProxyError> {
         let created_at = self.backend_time.now_ts();
         let request_kind = self
@@ -1403,10 +1403,9 @@ impl KeyStore {
         let diagnostic_metadata = self
             .resolve_request_log_diagnostic_metadata(request_log_id)
             .await?;
-        let request_user_id = diagnostic_metadata.request_user_id.clone().or(
-            self.resolve_request_rollup_user_id(token_id, Some(billing_subject))
-                .await?,
-        );
+        let request_user_id = diagnostic_metadata.request_user_id.clone().or(self
+            .resolve_request_rollup_user_id(token_id, Some(billing_subject))
+            .await?);
         let request_log_created_at = diagnostic_metadata.created_at;
         let upstream_operation_for_business = diagnostic_metadata.upstream_operation.clone();
         let retry_budget = Duration::from_secs(10);
@@ -1452,6 +1451,7 @@ impl KeyStore {
                     created_at,
                     request_user_id.as_deref(),
                     &diagnostic_metadata,
+                    credit_reservation_id,
                 )
                 .await
             {
@@ -1566,8 +1566,25 @@ impl KeyStore {
         created_at: i64,
         request_user_id: Option<&str>,
         diagnostic_metadata: &RequestLogDiagnosticMetadata,
+        credit_reservation_id: Option<&str>,
     ) -> Result<i64, ProxyError> {
         let mut tx = self.pool.begin().await?;
+        if let Some(id) = credit_reservation_id {
+            let existing: Option<(String, String, Option<i64>)> = sqlx::query_as(
+                "SELECT token_id, billing_subject, auth_token_log_id FROM quota_credit_reservations WHERE id = ?",
+            ).bind(id).fetch_optional(&mut *tx).await?;
+            if let Some((owner, subject, log_id)) = existing {
+                if owner != token_id || subject != billing_subject {
+                    return Err(ProxyError::Other(
+                        "credit reservation identity mismatch".to_string(),
+                    ));
+                }
+                if let Some(log_id) = log_id {
+                    tx.commit().await?;
+                    return Ok(log_id);
+                }
+            }
+        }
         let log_id: i64 = sqlx::query_scalar(
             r#"
             INSERT INTO auth_token_logs (
@@ -1696,6 +1713,25 @@ impl KeyStore {
         .bind(error_message)
         .execute(&mut *tx)
         .await?;
+        if let Some(id) = credit_reservation_id {
+            // Transfer the hold to the pending ledger entry in the same transaction.
+            // Retain a receipt so replaying a successful transfer returns the original log.
+            sqlx::query(
+                "INSERT INTO quota_credit_reservations
+                 (id, token_id, billing_subject, credits, expires_at, auth_token_log_id)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET auth_token_log_id = excluded.auth_token_log_id,
+                     expires_at = excluded.expires_at",
+            )
+            .bind(id)
+            .bind(token_id)
+            .bind(billing_subject)
+            .bind(business_credits.unwrap_or(1).max(1))
+            .bind(created_at.saturating_add(86400))
+            .bind(log_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(log_id)
     }

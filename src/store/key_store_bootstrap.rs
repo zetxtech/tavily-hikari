@@ -593,8 +593,11 @@ impl KeyStore {
         );
 
         if !needs_reconcile {
-            self.set_meta_i64(META_KEY_BILLING_LEDGER_STARTUP_HIGH_WATERMARK_V1, upper_bound)
-                .await?;
+            self.set_meta_i64(
+                META_KEY_BILLING_LEDGER_STARTUP_HIGH_WATERMARK_V1,
+                upper_bound,
+            )
+            .await?;
             eprintln!(
                 "billing ledger startup precheck skipped: upper_bound={upper_bound}, reason=no_gap"
             );
@@ -604,8 +607,11 @@ impl KeyStore {
         eprintln!("billing ledger startup repair started: upper_bound={upper_bound}");
         let repair_started = Instant::now();
         self.backfill_billing_ledger_from_auth_token_logs().await?;
-        self.set_meta_i64(META_KEY_BILLING_LEDGER_STARTUP_HIGH_WATERMARK_V1, upper_bound)
-            .await?;
+        self.set_meta_i64(
+            META_KEY_BILLING_LEDGER_STARTUP_HIGH_WATERMARK_V1,
+            upper_bound,
+        )
+        .await?;
         let elapsed = repair_started.elapsed();
         log_slow_db_operation(
             "billing ledger startup repair",
@@ -730,9 +736,7 @@ impl KeyStore {
         );
         Ok(store)
     }
-    pub(crate) async fn open_for_request_logs_gc(
-        database_path: &str,
-    ) -> Result<Self, ProxyError> {
+    pub(crate) async fn open_for_request_logs_gc(database_path: &str) -> Result<Self, ProxyError> {
         Self::open_for_request_logs_gc_with_time(database_path, BackendTime::system()).await
     }
 
@@ -2033,11 +2037,9 @@ impl KeyStore {
             .table_column_exists("auth_token_logs", "request_log_id")
             .await?
         {
-            sqlx::query(
-                "ALTER TABLE auth_token_logs ADD COLUMN request_log_id INTEGER",
-            )
-            .execute(&self.pool)
-            .await?;
+            sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN request_log_id INTEGER")
+                .execute(&self.pool)
+                .await?;
         }
 
         if self
@@ -2108,6 +2110,36 @@ impl KeyStore {
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_quota_subject_locks_expires_at
                ON quota_subject_locks(expires_at)"#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS quota_credit_reservations (
+                id TEXT PRIMARY KEY,
+                token_id TEXT NOT NULL,
+                billing_subject TEXT NOT NULL,
+                credits INTEGER NOT NULL CHECK (credits > 0),
+                expires_at INTEGER NOT NULL,
+                auth_token_log_id INTEGER
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_subject
+             ON quota_credit_reservations(billing_subject, expires_at)
+             WHERE auth_token_log_id IS NULL",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_expiry
+             ON quota_credit_reservations(expires_at)",
         )
         .execute(&self.pool)
         .await?;
@@ -2481,8 +2513,10 @@ impl KeyStore {
                     .await?
                     .is_none()
             {
-                self.reject_large_sidecar_startup_rebuild("api key usage bucket request-value backfill")
-                    .await?;
+                self.reject_large_sidecar_startup_rebuild(
+                    "api key usage bucket request-value backfill",
+                )
+                .await?;
                 self.backfill_api_key_usage_bucket_request_value_counts_v2()
                     .await?;
                 self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE, 1)
@@ -2646,10 +2680,7 @@ impl KeyStore {
                 .is_none()
             {
                 self.force_user_relogin_v1().await?;
-                self.set_meta_i64(
-                    META_KEY_FORCE_USER_RELOGIN_V1,
-                    self.backend_time.now_ts(),
-                )
+                self.set_meta_i64(META_KEY_FORCE_USER_RELOGIN_V1, self.backend_time.now_ts())
                     .await?;
             }
             self.seed_linuxdo_system_tags().await?;
@@ -2773,7 +2804,10 @@ impl KeyStore {
                 .await?;
         }
         for (column, ddl) in [
-            ("ha_source_kind", "ALTER TABLE ha_node_state ADD COLUMN ha_source_kind TEXT"),
+            (
+                "ha_source_kind",
+                "ALTER TABLE ha_node_state ADD COLUMN ha_source_kind TEXT",
+            ),
             (
                 "ha_direct_origin_scheme",
                 "ALTER TABLE ha_node_state ADD COLUMN ha_direct_origin_scheme TEXT",

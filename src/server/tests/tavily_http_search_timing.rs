@@ -1,6 +1,6 @@
-use super::*;
 use super::core_support_and_parsing::*;
 use super::upstream_support_and_manual_jobs::*;
+use super::*;
 
 #[tokio::test]
 async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_attempt() {
@@ -14,16 +14,11 @@ async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_atte
     let (upstream_addr, _hits) =
         spawn_http_search_mock_with_usage(expected_api_key.to_string()).await;
     let usage_base = format!("http://{upstream_addr}");
-    let metrics = Arc::new(
-        tavily_hikari::observability::Metrics::new(None).expect("test metrics"),
-    );
-    let proxy = TavilyProxy::with_endpoint(
-        vec![expected_api_key.to_string()],
-        &usage_base,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
+    let metrics = Arc::new(tavily_hikari::observability::Metrics::new(None).expect("test metrics"));
+    let proxy =
+        TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &usage_base, &db_str)
+            .await
+            .expect("proxy created");
     let token = proxy
         .create_access_token(Some("quota-test"))
         .await
@@ -99,7 +94,7 @@ async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_atte
 }
 
 #[tokio::test]
-async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() {
+async fn tavily_http_search_parallel_reservations_respect_shared_account_quota() {
     let db_path = temp_db_path("http-search-bound-account-lock-scope");
     let db_str = db_path.to_string_lossy().to_string();
 
@@ -116,13 +111,10 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
     .await;
     let usage_base = format!("http://{}", upstream_addr);
 
-    let proxy = TavilyProxy::with_endpoint(
-        vec![expected_api_key.to_string()],
-        &usage_base,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
+    let proxy =
+        TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &usage_base, &db_str)
+            .await
+            .expect("proxy created");
     let user_a = proxy
         .upsert_oauth_account(&OAuthAccountProfile {
             provider: "test".to_string(),
@@ -150,7 +142,7 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
         .await
         .expect("upsert account B");
     proxy
-        .update_account_business_quota_limits(&user_a.user_id, 100, 1_000, 10_000)
+        .update_account_business_quota_limits(&user_a.user_id, 100, 2, 10_000)
         .await
         .expect("set account A quota");
     proxy
@@ -196,26 +188,26 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
         assert_eq!(&owner, expected_user_id);
     }
 
-    let first_metrics = Arc::new(
-        tavily_hikari::observability::Metrics::new(None).expect("first request metrics"),
-    );
-    let second_metrics = Arc::new(
-        tavily_hikari::observability::Metrics::new(None).expect("second request metrics"),
-    );
-    let other_metrics = Arc::new(
-        tavily_hikari::observability::Metrics::new(None).expect("other account metrics"),
-    );
+    let first_metrics =
+        Arc::new(tavily_hikari::observability::Metrics::new(None).expect("first request metrics"));
+    let second_metrics =
+        Arc::new(tavily_hikari::observability::Metrics::new(None).expect("second request metrics"));
+    let other_metrics =
+        Arc::new(tavily_hikari::observability::Metrics::new(None).expect("other account metrics"));
     let first_addr =
         spawn_proxy_server_with_metrics(proxy.clone(), usage_base.clone(), first_metrics.clone())
             .await;
-    let second_addr = spawn_proxy_server_with_metrics(
-        proxy.clone(),
-        usage_base.clone(),
-        second_metrics.clone(),
-    )
-    .await;
+    let second_addr =
+        spawn_proxy_server_with_metrics(proxy.clone(), usage_base.clone(), second_metrics.clone())
+            .await;
     let other_addr =
-        spawn_proxy_server_with_metrics(proxy.clone(), usage_base, other_metrics.clone()).await;
+        spawn_proxy_server_with_metrics(proxy.clone(), usage_base.clone(), other_metrics.clone())
+            .await;
+    let second_instance =
+        TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &usage_base, &db_str)
+            .await
+            .expect("second proxy instance sharing database");
+    let denied_addr = spawn_proxy_server(second_instance, usage_base).await;
     let client = Client::new();
 
     let first = tokio::spawn({
@@ -265,20 +257,36 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if hits.load(Ordering::SeqCst) >= 2 {
+            if hits.load(Ordering::SeqCst) >= 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("distinct account reaches upstream while same account waits");
+    .expect("both same-account requests and distinct-account request reach upstream concurrently");
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .post(format!("http://{denied_addr}/api/tavily/search"))
+            .header("Authorization", format!("Bearer {}", first_a.token))
+            .json(&serde_json::json!({ "query": "third account A request" }))
+            .send(),
+    )
+    .await
+    .expect("quota rejection must not wait for upstream")
+    .expect("quota rejection response");
+    assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         hits.load(Ordering::SeqCst),
-        2,
-        "only the first same-account request and distinct-account request should reach upstream"
+        3,
+        "outstanding holds prevent overspend"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(credits), 0) FROM quota_credit_reservations WHERE billing_subject = ? AND auth_token_log_id IS NULL",
+    ).bind(format!("account:{}", user_a.user_id)).fetch_one(&pool).await.expect("read active holds");
+    assert_eq!(held, 2);
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     for _ in 0..3 {
         release.notify_one();
@@ -295,28 +303,27 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
     }
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    let second_phase_sums = assert_single_request_timing(
+    assert_single_request_timing(
         &second_metrics.gather_test_metrics(),
         "http_search",
         "POST",
         "search",
         "success",
     );
-    assert!(
-        second_phase_sums["billing_lock_wait"] > 0.05,
-        "same-account token must record the controlled billing wait"
-    );
-    let other_phase_sums = assert_single_request_timing(
+    assert_single_request_timing(
         &other_metrics.gather_test_metrics(),
         "http_search",
         "POST",
         "search",
         "success",
     );
-    assert!(
-        other_phase_sums["billing_lock_wait"] < 0.05,
-        "distinct account should not inherit the same-account billing wait"
-    );
+    let held_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM quota_credit_reservations WHERE auth_token_log_id IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read remaining holds");
+    assert_eq!(held_after, 0);
     assert_single_request_timing(
         &first_metrics.gather_test_metrics(),
         "http_search",

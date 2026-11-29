@@ -2,6 +2,160 @@ use super::jobs_and_request_log_retention::RequestLogsRetentionEnvGuard;
 use super::*;
 
 #[tokio::test]
+async fn pending_credit_reservations_are_atomic_and_settle_once() {
+    let db_path = temp_db_path("atomic-credit-reservations");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), "http://127.0.0.1:9", &db_str)
+        .await
+        .expect("first proxy");
+    let user = proxy
+        .upsert_oauth_account(&OAuthAccountProfile {
+            provider: "test".to_string(),
+            provider_user_id: "atomic-credit-reservations".to_string(),
+            username: Some("reservation_user".to_string()),
+            name: None,
+            avatar_template: None,
+            active: true,
+            trust_level: None,
+            raw_payload_json: None,
+        })
+        .await
+        .expect("create account");
+    proxy
+        .update_account_business_quota_limits(&user.user_id, 100, 2, 100)
+        .await
+        .expect("set quota");
+    let token = proxy
+        .ensure_user_token_binding(&user.user_id, Some("reservation"))
+        .await
+        .expect("create token");
+    let subject = format!("account:{}", user.user_id);
+    assert_eq!(
+        proxy
+            .peek_token_quota(&token.id)
+            .await
+            .expect("effective quota")
+            .daily_limit,
+        2
+    );
+    let other = TavilyProxy::with_endpoint(Vec::<String>::new(), "http://127.0.0.1:9", &db_str)
+        .await
+        .expect("second proxy");
+    let (a, b) = tokio::join!(
+        proxy.reserve_token_credits(&token.id, &subject, 2),
+        other.reserve_token_credits(&token.id, &subject, 2),
+    );
+    let mut hold = match (a.expect("first admission"), b.expect("second admission")) {
+        (CreditReservationOutcome::Reserved(hold), CreditReservationOutcome::Denied(_))
+        | (CreditReservationOutcome::Denied(_), CreditReservationOutcome::Reserved(hold)) => hold,
+        _ => panic!("only one request may reserve the remaining two credits"),
+    };
+    hold.release().await;
+    let CreditReservationOutcome::Reserved(next) = proxy
+        .reserve_token_credits(&token.id, &subject, 2)
+        .await
+        .expect("reserve released credits")
+    else {
+        panic!("released credits must be available");
+    };
+    hold = next;
+    hold.mark_dispatched();
+    let hold_id = hold.id().to_string();
+    drop(hold);
+    assert!(matches!(
+        other
+            .reserve_token_credits(&token.id, &subject, 1)
+            .await
+            .expect("check abandoned hold"),
+        CreditReservationOutcome::Denied(_)
+    ));
+    sqlx::query("UPDATE quota_credit_reservations SET expires_at = 0 WHERE id = ?")
+        .bind(&hold_id)
+        .execute(&proxy.key_store.pool)
+        .await
+        .expect("expire abandoned hold");
+    let CreditReservationOutcome::Reserved(hold) = other
+        .reserve_token_credits(&token.id, &subject, 2)
+        .await
+        .expect("reclaim expired hold")
+    else {
+        panic!("expired credits must be available");
+    };
+
+    let record = || {
+        proxy.record_reserved_billing_attempt_for_subject_request_log_metadata(
+            &token.id,
+            &Method::POST,
+            "/api/tavily/search",
+            None,
+            Some(200),
+            Some(200),
+            true,
+            OUTCOME_SUCCESS,
+            None,
+            1,
+            &subject,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(hold.id()),
+        )
+    };
+    let log_id = record().await.expect("transfer hold to pending ledger");
+    assert_eq!(record().await.expect("replay transfer"), log_id);
+    assert!(matches!(
+        other
+            .reserve_token_credits(&token.id, &subject, 2)
+            .await
+            .expect("pending counted"),
+        CreditReservationOutcome::Denied(_)
+    ));
+    proxy
+        .settle_pending_billing_attempt(log_id)
+        .await
+        .expect("settle");
+    other
+        .settle_pending_billing_attempt(log_id)
+        .await
+        .expect("replay settlement");
+    hold.release().await;
+    assert_eq!(
+        proxy
+            .peek_token_quota(&token.id)
+            .await
+            .expect("read usage")
+            .daily_used,
+        1
+    );
+    let CreditReservationOutcome::Reserved(last) = other
+        .reserve_token_credits(&token.id, &subject, 1)
+        .await
+        .expect("reserve unused credit")
+    else {
+        panic!("actual usage leaves one credit");
+    };
+    last.release().await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM quota_credit_reservations WHERE auth_token_log_id IS NULL"
+        )
+        .fetch_one(&proxy.key_store.pool)
+        .await
+        .expect("count active holds"),
+        0
+    );
+    drop(other);
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn create_access_token_returns_secret_when_post_commit_cleanup_fails() {
     let db_path = temp_db_path("access-token-post-commit-cleanup");
     let db_str = db_path.to_string_lossy().to_string();

@@ -858,8 +858,8 @@ async fn proxy_handler(
         );
     }
 
-    // Serialize per-token billable tool calls to keep `peek -> upstream -> charge` consistent.
-    let token_billing_guard = if !using_dev_open_admin_fallback
+    // Pin the billing subject before making an atomic credit reservation.
+    let mut token_billing_guard = if !using_dev_open_admin_fallback
         && billable_flag
         && lockable_tool
         && invalid_mcp_request_message.is_none()
@@ -886,7 +886,7 @@ async fn proxy_handler(
         })?;
     }
 
-    let mut _quota_verdict: Option<TokenQuotaVerdict> = None;
+    let mut credit_reservation = None;
     if let Some(tid) = token_id.as_deref() {
         // 1) 全量“任意请求”小时限频：所有通过鉴权的请求都会计入。
         if !using_dev_open_admin_fallback {
@@ -956,48 +956,59 @@ async fn proxy_handler(
             return Ok(resp);
         }
 
-        // 2) 业务配额（小时 / 日 / 月）只对 MCP 工具调用生效。
+        // Business quota admission is atomic across requests sharing a billing subject.
         if billable_flag {
-            match if let Some(subject) = billing_subject.as_deref() {
-                state.proxy.peek_token_quota_for_subject(subject).await
-            } else {
-                state.proxy.peek_token_quota(tid).await
-            } {
-                Ok(verdict) => {
-                    if !using_dev_open_admin_fallback {
-                        let blocked = if let Some(expected) = reserved_billable_credits {
-                            quota_would_exceed(&verdict, expected)
-                        } else {
-                            quota_exhausted_now(&verdict)
-                        };
-
-                        if blocked {
-                            let message =
-                                build_quota_error_message(&verdict, reserved_billable_credits);
-                            let _ = state
-                                .proxy
-                                .record_token_attempt_with_kind(
-                                    tid,
-                                    &method,
-                                    &path,
-                                    query.as_deref(),
-                                    Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
-                                    None,
-                                    true,
-                                    "quota_exhausted",
-                                    Some(&message),
-                                    &request_kind,
-                                )
-                                .await;
-                            let response =
-                                quota_exceeded_response(&verdict, reserved_billable_credits)?;
-                            return Ok(response);
-                        }
+            let admission = if let Some(subject) = billing_subject.as_deref() {
+                match state
+                    .proxy
+                    .reserve_token_credits(tid, subject, reserved_billable_credits.unwrap_or(1))
+                    .await
+                {
+                    Ok(tavily_hikari::CreditReservationOutcome::Reserved(hold)) => {
+                        credit_reservation = Some(hold);
+                        Ok(None)
                     }
-                    _quota_verdict = Some(verdict);
+                    Ok(tavily_hikari::CreditReservationOutcome::Denied(verdict)) => {
+                        Ok(Some(verdict))
+                    }
+                    Err(err) => Err(err),
                 }
+            } else {
+                state.proxy.peek_token_quota(tid).await.map(|verdict| {
+                    let blocked = !using_dev_open_admin_fallback
+                        && match reserved_billable_credits {
+                            Some(expected) => quota_would_exceed(&verdict, expected),
+                            None => quota_exhausted_now(&verdict),
+                        };
+                    blocked.then_some(verdict)
+                })
+            };
+            match admission {
+                Ok(Some(verdict)) => {
+                    let message = build_quota_error_message(&verdict, reserved_billable_credits);
+                    let _ = state
+                        .proxy
+                        .record_token_attempt_with_kind(
+                            tid,
+                            &method,
+                            &path,
+                            query.as_deref(),
+                            Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
+                            None,
+                            true,
+                            "quota_exhausted",
+                            Some(&message),
+                            &request_kind,
+                        )
+                        .await;
+                    return Ok(quota_exceeded_response(
+                        &verdict,
+                        reserved_billable_credits,
+                    )?);
+                }
+                Ok(None) => {}
                 Err(err) => {
-                    eprintln!("quota peek failed: {err}");
+                    eprintln!("quota reservation failed: {err}");
                     return Err(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             }
@@ -1022,6 +1033,9 @@ async fn proxy_handler(
                 business_calls_reservation = Some(reservation);
             }
             Ok(tavily_hikari::BusinessCalls1hReservationOutcome::Denied(verdict)) => {
+                if let Some(hold) = credit_reservation.take() {
+                    hold.release().await;
+                }
                 let message = build_business_calls_1h_limit_error_message(&verdict);
                 let _ = state
                     .proxy
@@ -1043,6 +1057,9 @@ async fn proxy_handler(
             }
             Ok(tavily_hikari::BusinessCalls1hReservationOutcome::NotApplicable) => {}
             Err(err) => {
+                if let Some(hold) = credit_reservation.take() {
+                    hold.release().await;
+                }
                 eprintln!("business calls 1h reserve failed: {err}");
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
@@ -1129,6 +1146,13 @@ async fn proxy_handler(
         fallback_reason: None,
         client_ip: Some(client_ip.clone()),
     };
+
+    if let Some(hold) = credit_reservation.as_mut() {
+        hold.mark_dispatched();
+        if let Some(guard) = token_billing_guard.as_mut() {
+            guard.release_for_upstream();
+        }
+    }
 
     let proxy_result = if incoming_proxy_session_id.is_none()
         && is_mcp_initialize
@@ -1430,10 +1454,8 @@ async fn proxy_handler(
                                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
                             }
                         };
-                        resp.headers.insert(
-                            HeaderName::from_static("mcp-session-id"),
-                            proxy_header,
-                        );
+                        resp.headers
+                            .insert(HeaderName::from_static("mcp-session-id"), proxy_header);
                         if !resp.headers.contains_key("mcp-protocol-version") {
                             let protocol_value = match ReqHeaderValue::from_str(protocol_version) {
                                 Ok(value) => value,
@@ -1508,10 +1530,8 @@ async fn proxy_handler(
                                     return Err(StatusCode::INTERNAL_SERVER_ERROR);
                                 }
                             };
-                            resp.headers.insert(
-                                HeaderName::from_static("mcp-session-id"),
-                                proxy_header,
-                            );
+                            resp.headers
+                                .insert(HeaderName::from_static("mcp-session-id"), proxy_header);
                         }
                     }
                 }
@@ -1660,7 +1680,7 @@ async fn proxy_handler(
                             if let Some(subject) = billing_subject.as_deref() {
                                 state
                                     .proxy
-                                    .record_pending_billing_attempt_for_subject_with_kind_request_log(
+                                    .record_reserved_billing_attempt_for_subject_with_kind_request_log(
                                         tid,
                                         &method,
                                         &path,
@@ -1682,6 +1702,7 @@ async fn proxy_handler(
                                         Some(resp.selection_effect_code.as_str()),
                                         resp.selection_effect_summary.as_deref(),
                                         resp.request_log_id,
+                                        credit_reservation.as_ref().map(|hold| hold.id()),
                                     )
                                     .await
                             } else {
@@ -1802,6 +1823,11 @@ async fn proxy_handler(
                         )
                         .await;
                 }
+                if billing_error.is_none()
+                    && let Some(hold) = credit_reservation.take()
+                {
+                    hold.release().await;
+                }
             }
             state
                 .proxy
@@ -1816,6 +1842,9 @@ async fn proxy_handler(
             Ok(build_response(resp))
         }
         Err(err) => {
+            if let Some(hold) = credit_reservation.take() {
+                hold.release().await;
+            }
             let _persistence_phase =
                 tavily_hikari::observability::begin_request_phase("persistence");
             state
@@ -1924,7 +1953,10 @@ fn request_limit_exceeded_response(
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
-        .header("Retry-After", verdict.retry_after_seconds.max(1).to_string())
+        .header(
+            "Retry-After",
+            verdict.retry_after_seconds.max(1).to_string(),
+        )
         .body(Body::from(payload.to_string()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

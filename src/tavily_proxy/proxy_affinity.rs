@@ -56,8 +56,8 @@ impl TavilyProxy {
         })
     }
 
-    /// Serialize quota/billing work per effective quota subject across both the local process
-    /// and any other instances sharing the same SQLite database.
+    /// Coordinate pending billing replay and admission within this process.
+    /// Cross-instance quota authorization is enforced by the durable credit reservation.
     pub async fn lock_token_billing(
         &self,
         token_id: &str,
@@ -99,10 +99,7 @@ impl TavilyProxy {
     ) -> Result<ApiKeyLease, ProxyError> {
         let lease = match self
             .key_store
-            .acquire_key_avoiding_transient_backoff_excluding(
-                HTTP_GLOBAL_BACKOFF_SCOPE,
-                old_key_id,
-            )
+            .acquire_key_avoiding_transient_backoff_excluding(HTTP_GLOBAL_BACKOFF_SCOPE, old_key_id)
             .await
         {
             Ok(lease) => lease,
@@ -129,10 +126,7 @@ impl TavilyProxy {
     ) -> Result<ApiKeyLease, ProxyError> {
         let lease = match self
             .key_store
-            .acquire_key_avoiding_transient_backoff_excluding(
-                HTTP_GLOBAL_BACKOFF_SCOPE,
-                old_key_id,
-            )
+            .acquire_key_avoiding_transient_backoff_excluding(HTTP_GLOBAL_BACKOFF_SCOPE, old_key_id)
             .await
         {
             Ok(lease) => lease,
@@ -239,11 +233,7 @@ impl TavilyProxy {
         }
     }
 
-    fn transient_backoff_retry_after_secs(
-        headers: &HeaderMap,
-        now: i64,
-        reason_code: &str,
-    ) -> i64 {
+    fn transient_backoff_retry_after_secs(headers: &HeaderMap, now: i64, reason_code: &str) -> i64 {
         if reason_code == FAILURE_KIND_UPSTREAM_UNKNOWN_403 {
             return Self::parse_retry_after_secs(headers, now)
                 .unwrap_or(UNKNOWN_403_TRANSIENT_BACKOFF_DEFAULT_SECS)
@@ -467,7 +457,11 @@ impl TavilyProxy {
                     .get(key_id)
                     .map(|state| state.cooldown_until)
                     .into_iter()
-                    .chain(global_cooldowns.get(key_id).map(|state| state.cooldown_until))
+                    .chain(
+                        global_cooldowns
+                            .get(key_id)
+                            .map(|state| state.cooldown_until),
+                    )
                     .max(),
                 recent_rate_limited_count: recent_rate_limited_counts
                     .get(key_id)

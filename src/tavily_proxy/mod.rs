@@ -1023,11 +1023,16 @@ impl QuotaSubjectLockGuard {
 #[derive(Debug)]
 pub struct TokenBillingGuard {
     billing_subject: String,
-    _local: tokio::sync::OwnedMutexGuard<()>,
+    local: Option<tokio::sync::OwnedMutexGuard<()>>,
     _subject_lock: QuotaSubjectLockGuard,
 }
 
 impl TokenBillingGuard {
+    /// Admission is durable before the mutex is released.
+    pub fn release_for_upstream(&mut self) {
+        drop(self.local.take());
+    }
+
     pub fn billing_subject(&self) -> &str {
         &self.billing_subject
     }
@@ -1195,6 +1200,7 @@ include!("proxy_affinity.rs");
 include!("proxy_http_and_logs.rs");
 include!("proxy_auth_and_oauth.rs");
 include!("proxy_usage_and_metrics.rs");
+include!("credit_reservation.rs");
 include!("proxy_request_limits.rs");
 include!("proxy_alerts.rs");
 include!("proxy_announcements.rs");

@@ -80,6 +80,14 @@ fn tavily_search_expected_credits(options: &Value) -> i64 {
     }
 }
 
+fn tavily_search_admission_credits(options: &Value) -> i64 {
+    if options.get("auto_parameters").and_then(Value::as_bool) == Some(true) {
+        2
+    } else {
+        tavily_search_expected_credits(options)
+    }
+}
+
 fn parse_positive_credit_count(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => number
@@ -182,7 +190,12 @@ fn tavily_extract_depth_credits(options: &Value) -> i64 {
 
 fn tavily_requested_url_count(options: &Value) -> usize {
     let from_urls = options.get("urls").and_then(|value| match value {
-        Value::Array(items) => Some(items.iter().filter(|item| non_empty_str(item).is_some()).count()),
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .filter(|item| non_empty_str(item).is_some())
+                .count(),
+        ),
         Value::String(raw) => Some(usize::from(!raw.trim().is_empty())),
         _ => None,
     });
@@ -310,7 +323,7 @@ fn tavily_research_estimated_credits(options: &Value) -> Option<i64> {
 
 fn tavily_http_reserved_credits(upstream_path: &str, options: &Value) -> i64 {
     match upstream_path {
-        "/search" => tavily_search_expected_credits(options),
+        "/search" => tavily_search_admission_credits(options),
         "/extract" => tavily_extract_expected_credits(options),
         "/crawl" => tavily_crawl_expected_credits(options),
         "/map" => tavily_map_expected_credits(options),
@@ -321,7 +334,7 @@ fn tavily_http_reserved_credits(upstream_path: &str, options: &Value) -> i64 {
 
 fn tavily_mcp_reserved_credits(tool: &str, options: &Value) -> i64 {
     match tool {
-        "tavily-search" => tavily_search_expected_credits(options),
+        "tavily-search" => tavily_search_admission_credits(options),
         "tavily-extract" => tavily_extract_expected_credits(options),
         "tavily-crawl" => tavily_crawl_expected_credits(options),
         "tavily-map" => tavily_map_expected_credits(options),
@@ -793,9 +806,7 @@ async fn proxy_tavily_http_endpoint(
         && let Some(val) = map.get("max_results").and_then(|v| v.as_i64())
         && val < 0
     {
-        return invalid_tavily_http_request_response(
-            "max_results must be non-negative",
-        );
+        return invalid_tavily_http_request_response("max_results must be non-negative");
     }
 
     if let Some(message) =
@@ -845,9 +856,8 @@ async fn proxy_tavily_http_endpoint(
     });
     let reserved_credits = tavily_http_reserved_credits(config.upstream_path, &options);
 
-    // Serialize billable requests per quota subject so `peek -> upstream -> charge` stays
-    // consistent across local concurrency and other instances sharing the same SQLite database.
-    let token_billing_guard = if !using_dev_open_admin_fallback {
+    // Pin the billing subject and reconcile older pending entries before admission.
+    let mut token_billing_guard = if !using_dev_open_admin_fallback {
         if let Some(tid) = auth_token_id.as_deref() {
             let result = {
                 let _phase = tavily_hikari::observability::begin_request_phase("preflight");
@@ -945,63 +955,71 @@ async fn proxy_tavily_http_endpoint(
         return invalid_tavily_http_request_response(message);
     }
 
+    let mut credit_reservation = None;
     if let Some(ref tid) = auth_token_id {
-        match if let Some(subject) = billing_subject.as_deref() {
-            state.proxy.peek_token_quota_for_subject(subject).await
-        } else {
-            state.proxy.peek_token_quota(tid).await
-        } {
-            Ok(verdict) => {
-                if !using_dev_open_admin_fallback {
-                    let blocked = quota_would_exceed(&verdict, reserved_credits);
-
-                    if blocked {
-                        let _ = state
-                            .proxy
-                            .record_token_attempt(
-                                tid,
-                                &method,
-                                &path,
-                                None,
-                                Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
-                                None,
-                                true,
-                                "quota_exhausted",
-                                Some("credits quota exhausted for this token"),
-                            )
-                            .await;
-                        let payload = json!({
-                            "error": "quota_exhausted",
-                            "message": "quota exhausted for this token",
-                        });
-                        let resp = Response::builder()
-                            .status(StatusCode::TOO_MANY_REQUESTS)
-                            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                            .body(Body::from(payload.to_string()))
-                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                        return Ok(resp);
-                    }
+        let admission = if let Some(subject) = billing_subject.as_deref() {
+            match state
+                .proxy
+                .reserve_token_credits(tid, subject, reserved_credits)
+                .await
+            {
+                Ok(tavily_hikari::CreditReservationOutcome::Reserved(hold)) => {
+                    credit_reservation = Some(hold);
+                    Ok(false)
                 }
+                Ok(tavily_hikari::CreditReservationOutcome::Denied(_)) => Ok(true),
+                Err(err) => Err(err),
             }
+        } else {
+            state.proxy.peek_token_quota(tid).await.map(|verdict| {
+                !using_dev_open_admin_fallback && quota_would_exceed(&verdict, reserved_credits)
+            })
+        };
+        match admission {
+            Ok(true) => {
+                let _ = state
+                    .proxy
+                    .record_token_attempt(
+                        tid,
+                        &method,
+                        &path,
+                        None,
+                        Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
+                        None,
+                        true,
+                        "quota_exhausted",
+                        Some("credits quota exhausted for this token"),
+                    )
+                    .await;
+                let payload = json!({
+                    "error": "quota_exhausted",
+                    "message": "quota exhausted for this token",
+                });
+                let resp = Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(payload.to_string()))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(resp);
+            }
+            Ok(false) => {}
             Err(err) => {
-                eprintln!("quota peek failed for {path}: {err}");
-                if let Some(tid) = auth_token_id.as_deref() {
-                    let msg = err.to_string();
-                    let _ = state
-                        .proxy
-                        .record_token_attempt(
-                            tid,
-                            &method,
-                            &path,
-                            None,
-                            Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16() as i64),
-                            None,
-                            true,
-                            "error",
-                            Some(msg.as_str()),
-                        )
-                        .await;
-                }
+                eprintln!("quota reservation failed for {path}: {err}");
+                let msg = err.to_string();
+                let _ = state
+                    .proxy
+                    .record_token_attempt(
+                        tid,
+                        &method,
+                        &path,
+                        None,
+                        Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16() as i64),
+                        None,
+                        true,
+                        "error",
+                        Some(msg.as_str()),
+                    )
+                    .await;
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
@@ -1024,6 +1042,9 @@ async fn proxy_tavily_http_endpoint(
                 business_calls_reservation = Some(reservation);
             }
             Ok(tavily_hikari::BusinessCalls1hReservationOutcome::Denied(verdict)) => {
+                if let Some(hold) = credit_reservation.take() {
+                    hold.release().await;
+                }
                 let message = build_business_calls_1h_limit_error_message(&verdict);
                 let _ = state
                     .proxy
@@ -1044,6 +1065,9 @@ async fn proxy_tavily_http_endpoint(
             }
             Ok(tavily_hikari::BusinessCalls1hReservationOutcome::NotApplicable) => {}
             Err(err) => {
+                if let Some(hold) = credit_reservation.take() {
+                    hold.release().await;
+                }
                 eprintln!("business calls 1h reserve failed for {path}: {err}");
                 let msg = err.to_string();
                 let _ = state
@@ -1068,6 +1092,13 @@ async fn proxy_tavily_http_endpoint(
     let mut headers = clone_headers(&parts.headers);
     headers.remove(axum::http::header::AUTHORIZATION);
     headers.remove(HIKARI_ROUTING_KEY_HEADER);
+
+    if let Some(hold) = credit_reservation.as_mut() {
+        hold.mark_dispatched();
+        if let Some(guard) = token_billing_guard.as_mut() {
+            guard.release_for_upstream();
+        }
+    }
 
     if config.upstream_path == "/research" {
         let result = state
@@ -1103,7 +1134,7 @@ async fn proxy_tavily_http_endpoint(
                         match if let Some(subject) = billing_subject.as_deref() {
                             state
                                 .proxy
-                                .record_pending_billing_attempt_for_subject_request_log_metadata(
+                                .record_reserved_billing_attempt_for_subject_request_log_metadata(
                                     tid,
                                     &method,
                                     &path,
@@ -1124,6 +1155,7 @@ async fn proxy_tavily_http_endpoint(
                                     Some(resp.selection_effect_code.as_str()),
                                     resp.selection_effect_summary.as_deref(),
                                     resp.request_log_id,
+                                    credit_reservation.as_ref().map(|hold| hold.id()),
                                 )
                                 .await
                         } else {
@@ -1184,29 +1216,31 @@ async fn proxy_tavily_http_endpoint(
                                         state.proxy.settle_pending_billing_attempt(log_id).await
                                     };
                                     match settlement {
-                                    Ok(PendingBillingSettleOutcome::Charged)
-                                    | Ok(PendingBillingSettleOutcome::AlreadySettled) => {}
-                                    Ok(PendingBillingSettleOutcome::RetryLater) => {
-                                        let msg = format!(
-                                            "charge_token_quota delayed for {path}: pending billing claim miss; will retry"
-                                        );
-                                        eprintln!("{msg}");
-                                        let _ = state
-                                            .proxy
-                                            .annotate_pending_billing_attempt(log_id, &msg)
-                                            .await;
-                                        billing_error = Some(msg);
+                                        Ok(PendingBillingSettleOutcome::Charged)
+                                        | Ok(PendingBillingSettleOutcome::AlreadySettled) => {}
+                                        Ok(PendingBillingSettleOutcome::RetryLater) => {
+                                            let msg = format!(
+                                                "charge_token_quota delayed for {path}: pending billing claim miss; will retry"
+                                            );
+                                            eprintln!("{msg}");
+                                            let _ = state
+                                                .proxy
+                                                .annotate_pending_billing_attempt(log_id, &msg)
+                                                .await;
+                                            billing_error = Some(msg);
+                                        }
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "charge_token_quota failed for {path}: {err}"
+                                            );
+                                            eprintln!("{msg}");
+                                            let _ = state
+                                                .proxy
+                                                .annotate_pending_billing_attempt(log_id, &msg)
+                                                .await;
+                                            billing_error = Some(msg);
+                                        }
                                     }
-                                    Err(err) => {
-                                        let msg = format!("charge_token_quota failed for {path}: {err}");
-                                        eprintln!("{msg}");
-                                        let _ = state
-                                            .proxy
-                                            .annotate_pending_billing_attempt(log_id, &msg)
-                                            .await;
-                                        billing_error = Some(msg);
-                                    }
-                                }
                                 }
                             }
                             Err(err) => {
@@ -1270,9 +1304,17 @@ async fn proxy_tavily_http_endpoint(
                     )
                     .await;
                 }
+                if billing_error.is_none()
+                    && let Some(hold) = credit_reservation.take()
+                {
+                    hold.release().await;
+                }
                 return Ok(build_response(resp));
             }
             Err(err) => {
+                if let Some(hold) = credit_reservation.take() {
+                    hold.release().await;
+                }
                 state
                     .proxy
                     .release_business_calls_1h_reservation(business_calls_reservation.take())
@@ -1392,7 +1434,7 @@ async fn proxy_tavily_http_endpoint(
                     match if let Some(subject) = billing_subject.as_deref() {
                         state
                             .proxy
-                            .record_pending_billing_attempt_for_subject_request_log_metadata(
+                            .record_reserved_billing_attempt_for_subject_request_log_metadata(
                                 tid,
                                 &method,
                                 &path,
@@ -1413,6 +1455,7 @@ async fn proxy_tavily_http_endpoint(
                                 Some(resp.selection_effect_code.as_str()),
                                 resp.selection_effect_summary.as_deref(),
                                 resp.request_log_id,
+                                credit_reservation.as_ref().map(|hold| hold.id()),
                             )
                             .await
                     } else {
@@ -1461,8 +1504,9 @@ async fn proxy_tavily_http_endpoint(
                                 billing_error = Some(msg);
                             } else {
                                 let settlement = {
-                                    let _phase =
-                                        tavily_hikari::observability::begin_request_phase("settlement");
+                                    let _phase = tavily_hikari::observability::begin_request_phase(
+                                        "settlement",
+                                    );
                                     state.proxy.settle_pending_billing_attempt(log_id).await
                                 };
                                 match settlement {
@@ -1553,9 +1597,17 @@ async fn proxy_tavily_http_endpoint(
                 )
                 .await;
             }
+            if billing_error.is_none()
+                && let Some(hold) = credit_reservation.take()
+            {
+                hold.release().await;
+            }
             Ok(build_response(resp))
         }
         Err(err) => {
+            if let Some(hold) = credit_reservation.take() {
+                hold.release().await;
+            }
             state
                 .proxy
                 .release_business_calls_1h_reservation(business_calls_reservation.take())
