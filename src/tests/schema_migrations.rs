@@ -1,6 +1,41 @@
 use super::*;
 
 #[tokio::test]
+async fn versioned_schema_restores_credit_reservations_on_warm_start() {
+    let db_path = temp_db_path("credit-reservation-warm-start");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+        .await
+        .expect("create database");
+    let token = proxy.create_access_token(Some("warm-start")).await.expect("create token");
+    let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+        .fetch_one(&proxy.key_store.pool).await.expect("migration count");
+    sqlx::query("DROP TABLE quota_credit_reservations")
+        .execute(&proxy.key_store.pool).await.expect("simulate stock database");
+    drop(proxy);
+
+    let reopened = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+        .await.expect("upgrade existing database");
+    let schema_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('quota_credit_reservations',
+        'idx_credit_reservations_subject', 'idx_credit_reservations_expiry')"
+    ).fetch_one(&reopened.key_store.pool).await.expect("reservation schema");
+    assert_eq!(schema_count, 3);
+    let stored_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+        .fetch_one(&reopened.key_store.pool).await.expect("migration ledger");
+    assert_eq!(stored_count, migration_count);
+    let subject = format!("token:{}", token.id);
+    let CreditReservationOutcome::Reserved(hold) = reopened.reserve_token_credits(
+        &token.id, &subject, 1,
+    ).await.expect("authorize credit after warm upgrade") else {
+        panic!("existing token should have credit available");
+    };
+    hold.release().await;
+    drop(reopened);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn versioned_schema_migrations_are_idempotent_and_fail_closed_on_drift() {
     let db_path = temp_db_path("versioned-schema-migrations");
     let db_str = db_path.to_string_lossy().to_string();

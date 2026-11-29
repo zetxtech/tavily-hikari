@@ -1,4 +1,39 @@
 impl KeyStore {
+    async fn ensure_credit_reservation_schema(&self) -> Result<(), ProxyError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS quota_credit_reservations (
+                id TEXT PRIMARY KEY,
+                token_id TEXT NOT NULL,
+                billing_subject TEXT NOT NULL,
+                credits INTEGER NOT NULL CHECK (credits > 0),
+                expires_at INTEGER NOT NULL,
+                auth_token_log_id INTEGER
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_subject
+             ON quota_credit_reservations(billing_subject, expires_at)
+             WHERE auth_token_log_id IS NULL",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_expiry
+             ON quota_credit_reservations(expires_at)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn create_index(&self, sql: &str) -> Result<(), ProxyError> {
         sqlx::query(sql).execute(&self.pool).await?;
         Ok(())
@@ -728,6 +763,8 @@ impl KeyStore {
                 store.run_warm_schema_semantic_maintenance().await?;
             }
         }
+        // Fork-local additive schema is required on both fresh and warm starts.
+        store.ensure_credit_reservation_schema().await?;
         store.reset_dashboard_rollup_integrity_pending_work_on_startup().await?;
         log_slow_db_operation(
             "sqlite startup total",
@@ -2110,36 +2147,6 @@ impl KeyStore {
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_quota_subject_locks_expires_at
                ON quota_subject_locks(expires_at)"#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS quota_credit_reservations (
-                id TEXT PRIMARY KEY,
-                token_id TEXT NOT NULL,
-                billing_subject TEXT NOT NULL,
-                credits INTEGER NOT NULL CHECK (credits > 0),
-                expires_at INTEGER NOT NULL,
-                auth_token_log_id INTEGER
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_subject
-             ON quota_credit_reservations(billing_subject, expires_at)
-             WHERE auth_token_log_id IS NULL",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_credit_reservations_expiry
-             ON quota_credit_reservations(expires_at)",
         )
         .execute(&self.pool)
         .await?;
